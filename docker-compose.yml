@@ -1,0 +1,126 @@
+# =============================================================================
+# Home Assistant - Plataforma de automatización del hogar
+# =============================================================================
+#
+# CONTENIDO:
+# - [001] Volúmenes: hass_data (external)
+# - [002] Redes: backend_net, proxy_net (external)
+# - [010] Home Assistant: homeassistant/home-assistant:latest
+# - [100] Healthcheck: curl healthcheck
+# - [200] Traefik: Labels, routing, SSL
+# - [300] Security: Rate limiting, headers
+#
+# DEPLOYMENT:
+# docker compose -f hass.yaml --env-file .env_hass up -d
+#
+# PREREQUISITOS:
+# docker network create backend_net
+# docker network create proxy_net
+#
+# POST-DEPLOYMENT:
+# ./fix-hass-proxy.sh  # Configurar trusted_proxies
+#
+# =============================================================================
+
+# [001] Volúmenes
+volumes:
+  hass_data:
+    external: true
+    name: hass_data
+
+# [002] Redes
+networks:
+  backend_net:
+    external: true
+  proxy_net:
+    external: true
+
+services:
+  # [010] Home Assistant
+  hass:
+    image: homeassistant/home-assistant:latest
+    restart: unless-stopped
+    container_name: hass
+    hostname: app.hass.luismaroto.com
+
+    # [010.1] Modo privilegiado para USB/hardware IoT
+    privileged: true
+
+    # [010.2] Capabilities de red
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+
+    # [010.3] Dispositivos USB: Zigbee/Z-Wave
+    devices:
+      - "/dev/ttyUSB0:/dev/ttyS0"
+
+    # [010.4] Timezone
+    environment:
+      - TZ=${GENERIC_TIMEZONE}
+
+    volumes:
+      - hass_data:/config
+      - /etc/localtime:/etc/localtime:ro
+      - /run/dbus:/run/dbus:ro
+
+    networks:
+      - backend_net
+      - proxy_net
+
+    # [100] Healthcheck
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8123"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+    # [010.5] Logging
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "50m"
+        max-file: "3"
+
+    # [200] Traefik Labels
+    labels:
+      - "traefik.enable=true"
+
+      # [300.1] Rate Limiting: 200 req/min, 100 burst
+      - "traefik.http.middlewares.hass-ratelimit.ratelimit.average=200"
+      - "traefik.http.middlewares.hass-ratelimit.ratelimit.period=1m"
+      - "traefik.http.middlewares.hass-ratelimit.ratelimit.burst=100"
+
+      # [300.2] Security Headers
+      - "traefik.http.middlewares.hass-security.headers.framedeny=true"
+      - "traefik.http.middlewares.hass-security.headers.browserxssfilter=true"
+      - "traefik.http.middlewares.hass-security.headers.contenttypenosniff=true"
+      - "traefik.http.middlewares.hass-security.headers.stsSeconds=31536000"
+      - "traefik.http.middlewares.hass-security.headers.stsIncludeSubdomains=true"
+      - "traefik.http.middlewares.hass-security.headers.stsPreload=true"
+      - "traefik.http.middlewares.hass-security.headers.forceSTSHeader=true"
+      - "traefik.http.middlewares.hass-security.headers.referrerPolicy=same-origin"
+      - "traefik.http.middlewares.hass-security.headers.permissionsPolicy=geolocation=(), microphone=(), camera=()"
+
+      # [200.1] Router HTTPS
+      - "traefik.http.routers.hass-secure.rule=Host(`app.hass.luismaroto.com`)"
+      - "traefik.http.routers.hass-secure.entrypoints=websecure"
+      - "traefik.http.routers.hass-secure.tls=true"
+      - "traefik.http.routers.hass-secure.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.hass-secure.service=hass"
+      - "traefik.http.routers.hass-secure.middlewares=hass-ratelimit,hass-security"
+
+      # [200.2] Router HTTP redirect
+      - "traefik.http.routers.hass.rule=Host(`app.hass.luismaroto.com`)"
+      - "traefik.http.routers.hass.entrypoints=web"
+      - "traefik.http.routers.hass.middlewares=redirect-to-https"
+
+      # [200.3] Service
+      - "traefik.http.services.hass.loadbalancer.server.port=8123"
+
+      # [200.4] Traefik Healthcheck
+      - "traefik.http.services.hass.loadbalancer.healthcheck.path=/"
+      - "traefik.http.services.hass.loadbalancer.healthcheck.interval=30s"
+      - "traefik.http.services.hass.loadbalancer.healthcheck.timeout=10s"
+      - "traefik.http.services.hass.loadbalancer.healthcheck.scheme=http"
